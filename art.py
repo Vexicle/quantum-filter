@@ -1,158 +1,103 @@
-from PIL import Image
-import secrets
-import math
+from pathlib import Path
+import numpy as np
+import qsimcirq
+import cirq
+from PIL import Image, ImageOps
 
-from PIL import Image
+BLOCK = 16     # pixels per circuit (one qubit per pixel)
+SHOTS = 2    # measurements per circuit
+SEED = 9
+
+rng = np.random.default_rng(SEED)
+simulator = qsimcirq.QSimSimulator()
 
 
-def vignette(image: Image) -> Image:
-    """ Take image, output image with vignette
+def _to_gray_array(image, size=None) -> np.ndarray:
+    """Open an image and return a 2D array with values from 0 to 1.
+
+    size: optional (width, height) limit. The aspect ratio does not change.
     """
-    strength=0.5
-    start=0.5
-    falloff=1.0
+    img = Image.open(image)
+    img = ImageOps.exif_transpose(img)  # apply camera rotation
 
-    rgb = image.convert("RGB")
+    if img.mode in ("I", "F") or img.mode.startswith("I;16"):
+        # 16-bit or 32-bit data: scale to the range 0 to 1
+        arr = np.asarray(img, dtype=np.float64)
+        lo, hi = arr.min(), arr.max()
+        arr = (arr - lo) / (hi - lo) if hi > lo else np.zeros_like(arr)
+    else:
+        # put transparent areas on a white background
+        if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+            img = img.convert("RGBA")
+            background = Image.new("RGBA", img.size, (255, 255, 255, 255))
+            img = Image.alpha_composite(background, img)
+        # "L" mode handles palette, CMYK, RGB and 1-bit images correctly
+        arr = np.asarray(img.convert("L"), dtype=np.float64) / 255.0
 
-    def darkness(value):
-        distance = value / 255.0
-        if distance <= start:
-            return 0
-        t = (distance - start) / (1.0 - start)
-        return round(255 * strength * t ** falloff)
+    if size is not None:
+        small = Image.fromarray(arr.astype(np.float32), mode="F")
+        small.thumbnail(size)
+        arr = np.asarray(small, dtype=np.float64)
 
-    mask = Image.radial_gradient("L").point(darkness)
-    mask = mask.resize(rgb.size, Image.Resampling.BICUBIC)
+    return np.clip(arr, 0.0, 1.0)
 
-    black = Image.new("RGB", rgb.size, (0, 0, 0))
-    result = Image.composite(black, rgb, mask)
 
-    return result
-
-def barrel(img: Image) -> Image:
-    """ Take image, output a barrel-distorted image
+def _measure_values(values: np.ndarray) -> np.ndarray:
+    """ encode brightness values as qubit rotations, entangle, then measure
     """
-    strength=0.2
-    grid=64
-    fill=(0, 0, 0)
     
-    img = img.convert("RGB")
-    w, h = img.size
-
-    def source_point(x, y):
-
-        nx = 2 * x / w - 1
-        ny = 2 * y / h - 1
-        r2 = nx * nx + ny * ny
-        f = (1 + strength * r2) / (1 + 2 * strength)
-
-        return ((nx * f + 1) * w / 2, (ny * f + 1) * h / 2)
-
-    xs = [round(i * w / grid) for i in range(grid + 1)]
-    ys = [round(j * h / grid) for j in range(grid + 1)]
-
-    mesh = []
-    for j in range(grid):
-        for i in range(grid):
-            x0, x1 = xs[i], xs[i + 1]
-            y0, y1 = ys[j], ys[j + 1]
-            quad = (
-                *source_point(x0, y0),  # upper-left
-                *source_point(x0, y1),  # lower-left
-                *source_point(x1, y1),  # lower-right
-                *source_point(x1, y0),  # upper-right
-            )
-            mesh.append(((x0, y0, x1, y1), quad))
-
-    return img.transform(
-        (w, h),
-        Image.Transform.MESH,
-        mesh,
-        resample=Image.Resampling.BICUBIC,
-        fillcolor=fill,
-    )
-
-def noise(image) -> Image:
-    """ Creates an image with the same dimensions as the input's image
-    """
-    pixels = image.load()
-    for x in range(image.width):
-        for y in range(image.height):
-            r,g,b = pixels[x, y]
-            
-            pixels[x, y] = (
-                secrets.randbelow(256), 
-                secrets.randbelow(256), 
-                secrets.randbelow(256)
-            )
-            
-    return image
+    qubits = cirq.LineQubit.range(len(values))
+    circuit = cirq.Circuit()
     
-def analogue(img: Image) -> Image:
-    """ Outputs an image with black-white lines based on the image input's size
-    """
-    base = Image.new("RGB", img.size, 128)
-    
-    left = 1 + secrets.randbelow(128)
-    black_turn = True
-    white_turn = False
-    pixels = base.load()
-    
-    for x in range(base.width):
-        for y in range(base.height):
-            r,g,b = pixels[x, y]
-                
-            if black_turn == True:
-                if left == 0:
-                    white_turn = True
-                    black_turn = False
-                    left = secrets.randbelow(128)
-                else:
-                    pixels[x, y] = (0,0,0)
-                    left += -1
-                    
-            elif white_turn == True:
-                if left == 0:
-                    white_turn = False
-                    black_turn = True
-                    left = secrets.randbelow(128)
-                else:
-                    pixels[x, y] = (256,256,256)
-                    left += -1
-            else:
-                print("!!!this is not meant to happen!!!")
-                    
-    return base
-    
-def camera(input: Image) -> Image:
-    """ Acts as a digital camera
-        Takes image, outputs with a camera filter
-    """
-    noisemap = noise(Image.new("RGB",input.size, 128))
-    analoguemap = analogue(input)
-    black = Image.new("RGBA", input.size, (0, 0, 0, 12))
-    black2 = Image.new("RGBA", input.size, (0, 0, 0, 3))
-    
-    result = Image.composite(analoguemap, input, black)
-    result2 = Image.composite(noisemap, result, black2)
-    return result2
-
-def main() -> None:
-    #display = Image.new("RGB",(647,647), 128)
-    #display = noise(display)
-    display = black = Image.new("RGB", (657, 657), (0, 0, 0))
-    #display = camera(display)
-    #display = vignette(display)
-    #display = barrel(display)
-    
-    for i in range(1,128):
-        display = camera(display)
-        display = vignette(display)
-        display = barrel(display)
+    for q, v in zip(qubits, values):
+        circuit.append(cirq.ry(np.pi * v).on(q))
         
-    display.save("output.jpeg", "JPEG")
-    ...
+    for a, b in zip(qubits, qubits[1:]):
+        circuit.append(cirq.CNOT(a, b))
+        
+    circuit.append(cirq.measure(*qubits, key="m"))
+    result = simulator.run(circuit, repetitions=SHOTS)
+    
+    return result.measurements["m"].mean(axis=0)
 
 
-if __name__ == '__main__':
+def quantum_art(seed_arr: np.ndarray) -> np.ndarray:
+    """ Apply the quantum effect to a 2D array of values
+    """
+    seed_arr = np.asarray(seed_arr, dtype=np.float64)
+    out = np.zeros_like(seed_arr)
+    height, width = seed_arr.shape
+    
+    for y in range(height):
+        for x in range(0, width, BLOCK):
+            out[y, x:x + BLOCK] = _measure_values(seed_arr[y, x:x + BLOCK])
+            
+    return out
+
+
+def quantum_block(image, size=None) -> Image.Image:
+    """Apply the quantum effect to an image. Return a grayscale image.
+    """
+    out = quantum_art(_to_gray_array(image, size))
+    return Image.fromarray((np.clip(out, 0, 1) * 255).astype(np.uint8))
+
+def save(arr, name, scale=8) -> None:
+    """ Converts array to image
+    """
+    
+    img = Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8))
+    img = img.resize((img.width * scale, img.height * scale), Image.NEAREST)
+    img.save(name)
+    
+def main() -> None:
+    seed_arr = _to_gray_array("_DSC0197.JPG", size=(1200, 800))
+    art = quantum_art(seed_arr)
+
+    save(art, "quantum_gray.png")
+
+    rgb = np.stack([art, seed_arr, np.abs(art - seed_arr)], axis=-1)
+    save(rgb, "quantum_color.png")
+
+
+if __name__ == "__main__":
     main()
